@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::{
   ArchivedCodeGenerationDataConcatenationScopeOutput, ArtifactExt, AssetInfo, BindingCell,
   ChunkInitFragments, CodeGenerationDataConcatenationScopeOutput, ConcatenationScope,
-  ModuleIdentifier, RuntimeGlobals, RuntimeSpec, RuntimeSpecMap, SourceType,
+  ModuleIdentifier, RuntimeGlobals, RuntimeNames, RuntimeSpec, RuntimeSpecMap, SourceType,
   incremental::IncrementalPasses,
 };
 
@@ -383,6 +383,9 @@ impl CodeGenerationResultBuilder {
 #[derive(Debug, Default)]
 pub struct CodeGenerationResults {
   map: IdentifierMap<RuntimeSpecMap<BindingCell<CodeGenerationResult>>>,
+  /// The runtime names the stored runtimes belong to, kept so lookups that only
+  /// have the results can still resolve a runtime name.
+  runtime_names: Option<Arc<RuntimeNames>>,
 }
 
 impl ArtifactExt for CodeGenerationResults {
@@ -390,6 +393,13 @@ impl ArtifactExt for CodeGenerationResults {
 }
 
 impl CodeGenerationResults {
+  pub fn new(runtime_names: Arc<RuntimeNames>) -> Self {
+    Self {
+      map: Default::default(),
+      runtime_names: Some(runtime_names),
+    }
+  }
+
   pub(crate) fn reserve(&mut self, additional: usize) {
     self.map.reserve(additional);
   }
@@ -516,6 +526,11 @@ impl CodeGenerationResults {
   pub fn inner(&self) -> &IdentifierMap<RuntimeSpecMap<BindingCell<CodeGenerationResult>>> {
     &self.map
   }
+
+  /// The runtime names the stored runtimes belong to.
+  pub fn runtime_names(&self) -> Option<&Arc<RuntimeNames>> {
+    self.runtime_names.as_ref()
+  }
 }
 
 #[derive(Debug)]
@@ -523,7 +538,8 @@ pub struct CodeGenerationJob<'a> {
   pub module: ModuleIdentifier,
   pub hash: RspackHashDigest,
   pub runtime: &'a RuntimeSpec,
-  pub runtimes: Vec<RuntimeSpec>,
+  /// Other chunk runtimes that share this module hash and generated result.
+  pub additional_runtimes: Vec<&'a RuntimeSpec>,
   // Most jobs have no scope. Keep it out of the queue's inline storage.
   pub scope: Option<Box<ConcatenationScope>>,
 }

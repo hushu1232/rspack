@@ -27,8 +27,8 @@ use rspack_core::{
   RuntimeCondition, RuntimeGlobals, RuntimeSpec, SideEffectsStateArtifact, StarReexportsInfo,
   TemplateContext, TemplateReplaceSource, UsageState, UsedName, collect_referenced_export_items,
   create_exports_object_referenced, create_no_exports_referenced, filter_runtime, get_exports_type,
-  get_runtime_key, get_terminal_binding, property_access,
-  render_make_deferred_namespace_mode_from_exports_type, to_normal_comment,
+  get_terminal_binding, property_access, render_make_deferred_namespace_mode_from_exports_type,
+  to_normal_comment,
 };
 use rspack_error::{Diagnostic, Error, Severity};
 use rspack_hash::{RspackHash, RspackHasher};
@@ -135,7 +135,7 @@ impl ESMExportImportedSpecifierDependency {
     module_graph_cache: &ModuleGraphCacheArtifact,
     exports_info_artifact: &ExportsInfoArtifact,
   ) -> ExportMode {
-    let key = (self.id, runtime.map(|r| get_runtime_key(r).clone()));
+    let key = (self.id, runtime.map(|r| r.bits().clone()));
     module_graph_cache.cached_get_mode(key, || {
       self.get_mode_inner(
         module_graph,

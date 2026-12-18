@@ -24,8 +24,8 @@ use crate::{
   ExportsInfoArtifact, ExportsType, FakeNamespaceObjectMode, ImportPhase, InitFragment,
   InitFragmentExt, InitFragmentKey, InitFragmentStage, Module, ModuleArgument, ModuleGraph,
   ModuleGraphCacheArtifact, ModuleId, ModuleIdentifier, NormalInitFragment, PathInfo,
-  RuntimeCondition, RuntimeGlobals, RuntimeSpec, UsedName, compile_boolean_matcher_from_lists,
-  contextify, escape_comment, property_access, render_comment,
+  RuntimeCondition, RuntimeGlobals, RuntimeNameId, RuntimeSpec, UsedName,
+  compile_boolean_matcher_from_lists, contextify, escape_comment, property_access, render_comment,
   runtime_globals::{
     RuntimeVariable, rspack_export_runtime_variable_name, rspack_runtime_variable_name,
     runtime_globals_to_string, runtime_variable_name,
@@ -743,29 +743,32 @@ struct CommentOptions<'a> {
   message: Option<&'a str>,
 }
 
-fn subtract_runtime(a: Option<&RuntimeSpec>, b: Option<&RuntimeSpec>) -> Option<RuntimeSpec> {
-  match (a, b) {
-    (Some(a), None) => Some(a.clone()),
-    (None, None) => None,
-    (None, Some(b)) => Some(b.clone()),
-    (Some(a), Some(b)) => Some(a.subtract(b)),
-  }
-}
-
+/// Calls `f` for every runtime of `runtime`, or once with `None` when the
+/// runtime is absent.
+///
+/// When `deterministic_order` is set, runtimes are visited in name order so
+/// callers that feed the result into a hasher get the same result in every
+/// process. Otherwise they are visited in interned-id order without resolving
+/// or sorting names.
 pub fn for_each_runtime<F>(runtime: Option<&RuntimeSpec>, mut f: F, deterministic_order: bool)
 where
-  F: FnMut(Option<&ustr::Ustr>),
+  F: FnMut(Option<RuntimeNameId>),
 {
   match runtime {
     None => f(None),
+    Some(runtime) if runtime.len() <= 1 => {
+      for id in runtime.ids() {
+        f(Some(id));
+      }
+    }
     Some(runtime) => {
       if deterministic_order {
-        for r in runtime.iter().sorted() {
-          f(Some(r));
+        for id in runtime.sorted_ids() {
+          f(Some(id));
         }
       } else {
-        for r in runtime.iter() {
-          f(Some(r));
+        for id in runtime.ids() {
+          f(Some(id));
         }
       }
     }
@@ -1103,36 +1106,19 @@ impl ModuleCodeTemplate {
       RuntimeCondition::Boolean(v) => return v.to_string(),
       RuntimeCondition::Spec(spec) => spec,
     };
-
-    let mut positive_runtime_ids = HashSet::default();
-    for_each_runtime(
-      Some(runtime_condition),
-      |runtime| {
-        if let Some(runtime_id) =
-          runtime.and_then(|runtime| chunk_graph.get_runtime_id(runtime.as_str()))
-        {
-          positive_runtime_ids.insert(runtime_id);
-        }
-      },
-      false,
-    );
-
-    let mut negative_runtime_ids = HashSet::default();
-    for_each_runtime(
-      subtract_runtime(runtime, Some(runtime_condition)).as_ref(),
-      |runtime| {
-        if let Some(runtime_id) =
-          runtime.and_then(|runtime| chunk_graph.get_runtime_id(runtime.as_str()))
-        {
-          negative_runtime_ids.insert(runtime_id);
-        }
-      },
-      false,
-    );
+    let runtime_ids = |spec: &RuntimeSpec| {
+      spec
+        .iter()
+        .filter_map(|name| chunk_graph.get_runtime_id(&name))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect()
+    };
+    let negative_runtime = runtime.map(|spec| spec.difference(runtime_condition));
 
     compile_boolean_matcher_from_lists(
-      positive_runtime_ids.into_iter().collect::<Vec<_>>(),
-      negative_runtime_ids.into_iter().collect::<Vec<_>>(),
+      runtime_ids(runtime_condition),
+      runtime_ids(negative_runtime.as_ref().unwrap_or(runtime_condition)),
     )
     .render(
       self

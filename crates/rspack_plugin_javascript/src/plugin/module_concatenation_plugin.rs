@@ -1133,7 +1133,11 @@ impl ModuleConcatenationPlugin {
               let name = export_info
                 .name()
                 .map_or("other exports".to_string(), |name| name.to_string());
-              format!("{} : {}", name, export_info.get_used_info())
+              format!(
+                "{} : {}",
+                name,
+                export_info.get_used_info(&compilation.runtime_names)
+              )
             });
           }
           // Code generation omits missing star exports from the validated empty targets.
@@ -1152,7 +1156,7 @@ impl ModuleConcatenationPlugin {
                 "{} : {} and {}",
                 name,
                 export_info.get_provided_info(),
-                export_info.get_used_info(),
+                export_info.get_used_info(&compilation.runtime_names),
               )
             });
           }
