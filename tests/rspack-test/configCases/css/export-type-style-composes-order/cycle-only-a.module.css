@@ -1,0 +1,3 @@
+.cycleOnlyA {
+  color: var(--cycle-only-accent from "./cycle-only-b.module.css");
+}

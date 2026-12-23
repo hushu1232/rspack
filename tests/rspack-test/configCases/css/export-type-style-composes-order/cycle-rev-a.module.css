@@ -1,0 +1,3 @@
+.cycleRevA {
+  color: var(--cycle-rev-accent from "./cycle-rev-b.module.css");
+}

@@ -1,0 +1,7 @@
+:root {
+  --cycle-only-accent: rgb(10, 11, 12);
+}
+
+.cycleOnlyB {
+  composes: cycleOnlyA from "./cycle-only-a.module.css";
+}

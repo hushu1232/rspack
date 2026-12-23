@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 
 use once_cell::sync::OnceCell;
-use rspack_collections::IdentifierMap;
+use rspack_collections::{IdentifierMap, IdentifierSet};
 use rspack_core::{
   ChunkGraph, Compilation, Context, CssBuildInfo, CssExportType, CssLayer,
   CssModuleRenderCondition, DependenciesBlock, Dependency, DependencyCodeGeneration, DependencyId,
-  DependencyType, ExternalModule, GenerateContext, Module, ModuleArgument, ModuleIdentifier,
-  ModuleInitFragments, RESERVED_IDENTIFIER, RuntimeGlobals, SourceType, TemplateContext,
-  UsageState, UsedNameItem, css_module_render_conditions_identifier,
+  DependencyType, ExternalModule, GenerateContext, Module, ModuleArgument, ModuleId,
+  ModuleIdentifier, ModuleInitFragments, RESERVED_IDENTIFIER, RuntimeGlobals, SourceType,
+  TemplateContext, UsageState, UsedNameItem, css_module_render_conditions_identifier,
   rspack_sources::{BoxSource, OriginalSource, RawStringSource, ReplaceSource, Source, SourceExt},
   to_identifier,
 };
@@ -814,6 +814,7 @@ impl<'a, 'g> CssModuleGenerator<'a, 'g> {
     let mut sink = CssStyleSink {
       generator: self,
       visited: visited_inlined_modules,
+      required: IdentifierSet::default(),
       code: String::new(),
       require,
       anonymous_layer_builders: Vec::new(),
@@ -1282,10 +1283,12 @@ impl<'g> CssModuleGraphSink<'g> for CssModuleGenerator<'_, 'g> {
     let id = *import.id();
     let target_export = find_export(target, import.import_name());
     let is_self_import = target.identifier() == self.module.identifier();
-    // `exportType: "style"` targets inject `<style>` when evaluated in JS, so
-    // keep their runtime require unless the importer emits it separately.
+    // `exportType: "style"` targets inject `<style>` when evaluated in JS;
+    // `CssStyleSink` emits their require for `style` importers.
     let can_inline_js = target_export.is_some()
-      && (is_self_import || css_module_export_type(target) != Some(CssExportType::Style));
+      && (is_self_import
+        || css_module_export_type(target) != Some(CssExportType::Style)
+        || self.export_type == Some(CssExportType::Style));
     let mut value = if let Some(target_export) = target_export {
       let nested_requirements = CssExportRequirements {
         css: requirements.css,
@@ -1418,6 +1421,7 @@ enum CssStyleImportState {
 struct CssStyleSink<'v, 'a, 'g> {
   generator: &'v mut CssModuleGenerator<'a, 'g>,
   visited: &'v mut HashSet<String>,
+  required: IdentifierSet,
   code: String,
   require: (String, &'static str, &'static str),
   // Non-empty while collecting an inlined anonymous `@import ... layer` subtree
@@ -1425,9 +1429,55 @@ struct CssStyleSink<'v, 'a, 'g> {
   anonymous_layer_builders: Vec<CssSourceBuilder>,
 }
 
+impl CssStyleSink<'_, '_, '_> {
+  fn emit_style_require(&mut self, identifier: ModuleIdentifier, module_id: &ModuleId) {
+    if !self.required.insert(identifier) {
+      return;
+    }
+    let concatenated = self
+      .generator
+      .generate_context
+      .concatenation_scope
+      .as_ref()
+      .is_some_and(|scope| {
+        scope.is_module_in_scope(&identifier) && scope.is_module_concatenated(&identifier)
+      });
+    if !concatenated {
+      self.code.push_str(&self.require.0);
+      self.code.push_str(self.require.1);
+      self.code.push_str(&json_stringify(module_id));
+      self.code.push_str(self.require.2);
+      self.code.push_str(";\n");
+    }
+  }
+}
+
 impl<'g> CssModuleGraphSink<'g> for CssStyleSink<'_, '_, 'g> {
   type ExportValue = ();
   type State = CssStyleImportState;
+
+  fn visit_icss_import(
+    &mut self,
+    walker: &mut CssModuleGraphWalker<'g>,
+    _import: &'g CssIcssImportDependency,
+    module: &'g dyn Module,
+    _requirements: CssExportRequirements,
+    _follow_self_imports: bool,
+  ) -> Result<Self::ExportValue> {
+    let identifier = module.identifier();
+    if walker.is_active_import(&identifier)
+      || css_module_export_type(module) != Some(CssExportType::Style)
+    {
+      return Ok(());
+    }
+    let compilation = self.generator.generate_context.compilation;
+    let Some(module_id) = ChunkGraph::get_module_id(&compilation.module_ids_artifact, identifier)
+    else {
+      return Ok(());
+    };
+    self.emit_style_require(identifier, module_id);
+    Ok(())
+  }
 
   fn enter_import(
     &mut self,
@@ -1445,21 +1495,7 @@ impl<'g> CssModuleGraphSink<'g> for CssStyleSink<'_, '_, 'g> {
     if self.anonymous_layer_builders.is_empty()
       && !walker.is_css_import_inlined_style(dependency, module)
     {
-      let concatenated = self
-        .generator
-        .generate_context
-        .concatenation_scope
-        .as_ref()
-        .is_some_and(|scope| {
-          scope.is_module_in_scope(&identifier) && scope.is_module_concatenated(&identifier)
-        });
-      if !concatenated {
-        self.code.push_str(&self.require.0);
-        self.code.push_str(self.require.1);
-        self.code.push_str(&json_stringify(module_id));
-        self.code.push_str(self.require.2);
-        self.code.push_str(";\n");
-      }
+      self.emit_style_require(identifier, module_id);
       return Ok(None);
     }
     if module.build_result().source.is_none() {

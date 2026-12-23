@@ -1,0 +1,8 @@
+:root {
+  --cycle-rev-accent: rgb(7, 8, 9);
+}
+
+.cycleRevB {
+  composes: cycleRevA from "./cycle-rev-a.module.css";
+  background: cyan;
+}
