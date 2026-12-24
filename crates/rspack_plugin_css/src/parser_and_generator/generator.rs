@@ -201,14 +201,23 @@ impl<'a, 'g> CssModuleGenerator<'a, 'g> {
     let identifier = self.module.identifier();
     let runtime = self.generate_context.runtime;
     let exports_info_artifact = &self.generate_context.compilation.exports_info_artifact;
-    get_used_exports(
+    let mut exports = get_used_exports(
       self.css_build_info,
       self.generate_context.compilation.get_module_graph(),
       identifier,
       runtime,
       exports_info_artifact,
     )
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if matches!(
+      self.export_type,
+      Some(CssExportType::Text | CssExportType::CssStyleSheet)
+    ) {
+      // `exportType: "text"` and `"css-style-sheet"` reserve the JS `default`
+      // export for the stylesheet value rather than a `.default` CSS export.
+      exports.shift_remove("default");
+    }
+    exports
   }
 
   pub(crate) fn generate_css_source(mut self) -> Result<BoxSource> {

@@ -1,0 +1,12 @@
+.default {
+  color: red;
+}
+
+.foo {
+  color: blue;
+}
+
+.composedLocal {
+  composes: default;
+  background: white;
+}

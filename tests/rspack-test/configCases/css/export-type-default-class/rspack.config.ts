@@ -1,0 +1,33 @@
+import { defineConfig } from '@rspack/cli';
+
+const createConfig = (concat: boolean) =>
+  defineConfig({
+    target: 'web',
+    mode: 'development',
+    devtool: false,
+    optimization: {
+      concatenateModules: concat,
+      mangleExports: concat,
+      usedExports: concat,
+    },
+    module: {
+      rules: [
+        {
+          test: /text.*\.module\.css$/,
+          type: 'css/module',
+          parser: { exportType: 'text' },
+        },
+        {
+          test: /sheet\.module\.css$/,
+          type: 'css/module',
+          parser: { exportType: 'css-style-sheet' },
+        },
+        {
+          test: /consumer\.module\.css$/,
+          type: 'css/module',
+        },
+      ],
+    },
+  });
+
+export default defineConfig([createConfig(false), createConfig(true)]);

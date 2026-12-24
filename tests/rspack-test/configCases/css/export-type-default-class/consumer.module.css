@@ -1,0 +1,12 @@
+:import("./text.module.css") {
+  textDefault: default;
+}
+
+:export {
+  importedTextDefault: textDefault;
+}
+
+.fromText {
+  composes: default from "./text.module.css";
+  margin: 1px;
+}
