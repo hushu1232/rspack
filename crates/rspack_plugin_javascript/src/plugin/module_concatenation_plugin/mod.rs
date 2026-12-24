@@ -18,9 +18,10 @@ use rspack_core::{
 };
 use rspack_error::Result;
 use rspack_hook::{plugin, plugin_hook};
-use rspack_util::concat_string;
 use rustc_hash::FxHashSet as HashSet;
+use smallvec::{SmallVec, smallvec};
 
+use self::bailout::BailoutReason;
 use crate::{
   dependency::ESMExportImportedSpecifierDependency,
   parser_and_generator::JavaScriptParserAndGenerator,
@@ -149,7 +150,7 @@ fn module_runtime(compilation: &Compilation, id: ModuleIdentifier) -> Cow<'_, Ru
 #[derive(Debug)]
 struct InnerBailout {
   module: ModuleIdentifier,
-  message: Cow<'static, str>,
+  reason: BailoutReason,
 }
 
 type InnerBailouts = IdentifierMap<Arc<InnerBailout>>;
@@ -178,7 +179,7 @@ struct Node {
 
 struct CandidateCheck {
   node: Node,
-  reasons: Vec<Cow<'static, str>>,
+  reasons: SmallVec<[BailoutReason; 1]>,
 }
 
 fn select_candidates(compilation: &mut Compilation) -> CandidateSelection {
@@ -208,33 +209,28 @@ fn select_candidates(compilation: &mut Compilation) -> CandidateSelection {
     .into_par_iter()
     .with_min_len(32)
     .map(|(id, pre_order_index)| {
-      let CandidateCheck { node, mut reasons } = check_eligibility(
+      let CandidateCheck { node, reasons } = check_eligibility(
         compilation,
         id,
         safe_unknown_empty_commonjs_modules.contains(&id),
         &empty_star_exports,
       );
+      let mut inner_bailout = None;
       let messages = reasons
-        .iter()
-        .map(|r| {
-          OptimizationBailoutItem::Message(concat_string!("ModuleConcatenation bailout: ", r))
+        .into_iter()
+        .map(|reason| {
+          let reason = Arc::new(InnerBailout { module: id, reason });
+          // Roots referring to this module share its last inner bailout.
+          if !node.can_be_inner {
+            inner_bailout = Some(Arc::clone(&reason));
+          }
+          OptimizationBailoutItem::Deferred { module: id, reason }
         })
         .collect::<Vec<_>>();
-      let reason = if node.can_be_inner {
-        None
-      } else {
-        reasons.pop().map(|message| {
-          Arc::new(InnerBailout {
-            module: id,
-            message,
-          })
-        })
-      };
-      (node, pre_order_index, messages, reason)
+      (node, pre_order_index, messages, inner_bailout)
     })
     .collect();
 
-  // Build messages in parallel and transfer each vector into the graph only once.
   let module_graph = compilation.get_module_graph_mut();
   let mut candidates = Vec::with_capacity(results.len());
   let mut inner_bailouts =
@@ -299,7 +295,7 @@ fn check_eligibility(
     grouped: false,
     exports_known: false,
   };
-  let mut reasons = Vec::new();
+  let mut reasons = SmallVec::new();
   let reject = |reason| CandidateCheck {
     node: Node {
       id: module_identifier,
@@ -309,7 +305,7 @@ fn check_eligibility(
       grouped: false,
       exports_known: false,
     },
-    reasons: vec![reason],
+    reasons: smallvec![reason],
   };
   let chunk_graph = &compilation.build_chunk_graph_artifact.chunk_graph;
   let module_graph = compilation.get_module_graph();
@@ -333,27 +329,28 @@ fn check_eligibility(
   };
 
   if let Some(reason) = bailout {
-    return reject(reason);
+    return reject(BailoutReason::Module(reason));
   }
   if ModuleGraph::is_async(&compilation.async_modules_artifact, &module_identifier) {
-    return reject("Module is async".into());
+    return reject(BailoutReason::Async);
   }
   if !module.build_info().strict {
-    return reject("Module is not in strict mode".into());
+    return reject(BailoutReason::NotStrict);
   }
   let chunk_count = chunk_graph.get_number_of_module_chunks(module_identifier);
   if chunk_count == 0 {
-    return reject("Module is not in any chunk".into());
+    return reject(BailoutReason::NoChunks);
   }
 
   node.multiple_chunks = chunk_count > 1;
   match check_exports(compilation, module_identifier, empty_star_exports) {
-    ExportSurface::Unresolved(reason) => return reject(reason.into()),
-    ExportSurface::Dynamic(reason) => {
+    // Dynamic exports only prevent a module from being a root.
+    Some(reason @ BailoutReason::DynamicExports(_)) => {
       node.can_be_root = false;
-      reasons.push(reason.into());
+      reasons.push(reason);
     }
-    ExportSurface::Static => {}
+    Some(reason) => return reject(reason),
+    None => {}
   }
   node.exports_known = matches!(
     compilation
@@ -365,7 +362,7 @@ fn check_eligibility(
   );
   if chunk_graph.is_entry_module(&module_identifier) {
     node.can_be_inner = false;
-    reasons.push("Module is an entry point".into());
+    reasons.push(BailoutReason::Entry);
   }
 
   if compilation.options.experiments.defer_import
@@ -374,33 +371,26 @@ fn check_eligibility(
       &module_identifier,
     )
   {
-    reasons.push("Module is deferred".into());
+    reasons.push(BailoutReason::Deferred);
     node.can_be_inner = false;
   }
 
   CandidateCheck { node, reasons }
 }
 
-// Dynamic exports prevent a module from being a root. An unresolved
-// re-export also prevents the module from becoming an inner member.
-enum ExportSurface {
-  Static,
-  Dynamic(String),
-  Unresolved(String),
-}
-
 fn check_exports(
   compilation: &Compilation,
   module_identifier: ModuleIdentifier,
   empty_star_exports: &HashSet<DependencyId>,
-) -> ExportSurface {
+) -> Option<BailoutReason> {
   let module_graph = compilation.get_module_graph();
   let exports_info = compilation
     .exports_info_artifact
     .get_exports_info_data(&module_identifier);
   let relevant_exports = exports_info.get_relevant_exports(None);
-  let mut unknown_exports = None;
-  let mut unknown_provided_exports = None;
+  let mut unresolved = Vec::new();
+  let mut dynamic = Vec::new();
+  // Code generation omits missing star exports from validated empty targets.
   for export_info in relevant_exports {
     if export_info.is_reexport()
       && !matches!(
@@ -414,44 +404,22 @@ fn check_exports(
       )
       && !is_export_info_from_dependencies(export_info, empty_star_exports)
     {
-      unknown_exports.get_or_insert_with(Vec::new).push({
-        let name = export_info
-          .name()
-          .map_or_else(|| "other exports".to_string(), |name| name.to_string());
-        format!("{} : {}", name, export_info.get_used_info())
-      });
-    }
-    // Code generation omits missing star exports from the validated empty targets.
-    // Other unknown exports still need runtime checks and cannot provide a root surface.
-    if !matches!(export_info.provided(), Some(ExportProvided::Provided))
+      // Keep the original export identity. Usage text is only needed for diagnostics.
+      unresolved.push(export_info.id());
+    } else if unresolved.is_empty()
+      && !matches!(export_info.provided(), Some(ExportProvided::Provided))
       && !is_export_info_from_dependencies(export_info, empty_star_exports)
     {
-      unknown_provided_exports.get_or_insert_with(Vec::new).push({
-        let name = export_info
-          .name()
-          .map_or_else(|| "other exports".to_string(), |name| name.to_string());
-        format!(
-          "{} : {} and {}",
-          name,
-          export_info.get_provided_info(),
-          export_info.get_used_info(),
-        )
-      });
+      dynamic.push(export_info.id());
     }
   }
 
-  if let Some(exports) = unknown_exports {
-    ExportSurface::Unresolved(format!(
-      "Reexports in this module do not have a static target ({})",
-      exports.join(", ")
-    ))
-  } else if let Some(exports) = unknown_provided_exports {
-    ExportSurface::Dynamic(format!(
-      "List of module exports is dynamic ({})",
-      exports.join(", ")
-    ))
+  if !unresolved.is_empty() {
+    Some(BailoutReason::UnresolvedReexports(unresolved))
+  } else if !dynamic.is_empty() {
+    Some(BailoutReason::DynamicExports(dynamic))
   } else {
-    ExportSurface::Static
+    None
   }
 }
 

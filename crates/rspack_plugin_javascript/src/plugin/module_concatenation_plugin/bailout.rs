@@ -1,18 +1,69 @@
 //! Preserve the pre-concatenation graph facts needed by deferred stats messages.
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use itertools::Itertools;
 use rayon::prelude::*;
 use rspack_collections::{IdentifierMap, IdentifierSet};
 use rspack_core::{
-  ChunkUkey, Compilation, DependenciesBlock, ModuleGraph, ModuleGraphConnection, ModuleIdentifier,
-  OptimizationBailoutItem, OptimizationBailoutReason, RuntimeSpec,
+  ChunkUkey, Compilation, DependenciesBlock, ExportInfo, ModuleGraph, ModuleGraphConnection,
+  ModuleIdentifier, OptimizationBailoutItem, OptimizationBailoutReason, RuntimeSpec,
   concatenated_module::is_esm_dep_like, get_cached_readable_identifier,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{ConcatConfiguration, InnerBailout, InnerBailouts, Node, module_runtime};
+
+#[derive(Debug)]
+pub(super) enum BailoutReason {
+  Module(Cow<'static, str>),
+  Async,
+  NotStrict,
+  NoChunks,
+  Entry,
+  Deferred,
+  UnresolvedReexports(Vec<ExportInfo>),
+  DynamicExports(Vec<ExportInfo>),
+}
+
+impl InnerBailout {
+  fn detail(&self, compilation: &Compilation) -> Cow<'_, str> {
+    let (summary, exports) = match &self.reason {
+      BailoutReason::Module(message) => return Cow::Borrowed(message),
+      BailoutReason::Async => return "Module is async".into(),
+      BailoutReason::NotStrict => return "Module is not in strict mode".into(),
+      BailoutReason::NoChunks => return "Module is not in any chunk".into(),
+      BailoutReason::Entry => return "Module is an entry point".into(),
+      BailoutReason::Deferred => return "Module is deferred".into(),
+      BailoutReason::UnresolvedReexports(exports) => (
+        "Reexports in this module do not have a static target",
+        exports,
+      ),
+      BailoutReason::DynamicExports(exports) => ("List of module exports is dynamic", exports),
+    };
+    let details = exports.iter().format_with(", ", |export, f| {
+      let info = export.as_data(&compilation.exports_info_artifact);
+      let name = info.name().map_or("other exports", |name| name.as_str());
+      f(&format_args!("{name} : "))?;
+      if matches!(self.reason, BailoutReason::DynamicExports(_)) {
+        f(&format_args!("{} and ", info.get_provided_info()))?;
+      }
+      f(&info.get_used_info())
+    });
+    format!("{summary} ({details})").into()
+  }
+}
+
+impl OptimizationBailoutReason for InnerBailout {
+  fn message(
+    &self,
+    _module: ModuleIdentifier,
+    _graph: &ModuleGraph,
+    compilation: &Compilation,
+  ) -> String {
+    format!("ModuleConcatenation bailout: {}", self.detail(compilation))
+  }
+}
 
 struct UngroupedRootImports {
   root: ModuleIdentifier,
@@ -381,7 +432,7 @@ impl OptimizationBailoutReason for RootBailout {
     let prefix = format!("ModuleConcatenation bailout: Cannot concat with {module}");
     let info = &self.snapshot.facts[&module];
     if let Some(reason) = &info.reason {
-      return format!("{prefix}: {}", reason.message);
+      return format!("{prefix}: {}", reason.detail(compilation));
     }
     let root = &self.snapshot.facts[&self.root];
     let readable = |id| {
@@ -454,7 +505,7 @@ impl OptimizationBailoutReason for RootBailout {
       );
     }
     self
-      .importer_reason(module, others, &prefix, readable)
+      .importer_reason(module, others, &prefix, readable, compilation)
       .unwrap_or(prefix)
   }
 }
@@ -466,13 +517,15 @@ impl RootBailout {
     others: IdentifierSet,
     prefix: &str,
     readable: impl Fn(ModuleIdentifier) -> String,
+    compilation: &Compilation,
   ) -> Option<String> {
     for id in std::iter::once(module).chain(others.into_iter().sorted_unstable()) {
       let fact = &self.snapshot.facts[&id];
       if let Some(reason) = &fact.reason {
         return Some(format!(
           "{prefix} because of {}: {}",
-          reason.module, reason.message
+          reason.module,
+          reason.detail(compilation)
         ));
       }
       let mut syntax: IdentifierMap<Vec<&'static str>> = IdentifierMap::default();
@@ -493,7 +546,8 @@ impl RootBailout {
         {
           return Some(format!(
             "{prefix} because of {}: {}",
-            reason.module, reason.message
+            reason.module,
+            reason.detail(compilation)
           ));
         }
       }
